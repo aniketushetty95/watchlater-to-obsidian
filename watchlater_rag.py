@@ -61,6 +61,11 @@ class Cfg:
     chat_ctx: int
     presence_penalty: float
     limit: int | None
+    keep_alive: str = "30m"       # how long Ollama keeps a model in VRAM after its last request
+    delay_min: float = 5.0        # seconds between requests to YouTube (random in [min, max])
+    delay_max: float = 10.0
+    batch_size: int = 50          # after this many videos, take a longer pause (0 = never)
+    batch_pause: float = 600.0    # seconds
 
 
 SCHEMA = """
@@ -89,7 +94,7 @@ _MIGRATIONS = [
     ("sumvec_done", "model", "TEXT"),
 ]
 
-PROMPT_VERSION = "3"    # bump when SUMMARY_SYS, the summary prompt or its schema changes
+PROMPT_VERSION = "4"    # bump when SUMMARY_SYS, the summary prompt or its schema changes
 CHUNKER_VERSION = "1"   # bump when make_chunks parameters change
 
 
@@ -143,6 +148,29 @@ def index_tag(cfg: Cfg) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", cfg.embed_model).strip("-") + f"-c{CHUNKER_VERSION}"
 
 
+class Throttle:
+    """Polite pacing for requests to YouTube: a random delay after every item, plus a longer pause after
+    every `batch_size` items. Call wait() once per item; pass last=True for the final one (no pointless
+    trailing sleep). `batches=False` keeps only the per-item delay (used for Whisper downloads, which
+    are already spaced out by minutes of transcription)."""
+
+    def __init__(self, cfg: Cfg, batches: bool = True, sleep=time.sleep, rng=random.uniform):
+        self.lo, self.hi = cfg.delay_min, max(cfg.delay_max, cfg.delay_min)
+        self.batch_size = cfg.batch_size if batches else 0
+        self.pause = cfg.batch_pause
+        self.sleep, self.rng, self.done = sleep, rng, 0
+
+    def wait(self, last: bool = False) -> None:
+        self.done += 1
+        if last:
+            return
+        if self.batch_size and self.done % self.batch_size == 0:
+            tqdm.write(f"{self.done} done; pausing {self.pause:.0f}s to stay under YouTube's rate limits ...")
+            self.sleep(self.pause)
+        else:
+            self.sleep(self.rng(self.lo, self.hi))
+
+
 def index_names(cfg: Cfg) -> tuple[str, str]:
     """(transcript-chunk collection, summary collection): versioned, so models never mix."""
     t = index_tag(cfg)
@@ -193,6 +221,11 @@ def ollama_client(cfg: Cfg):
     return ollama.Client(host=cfg.host) if cfg.host else ollama.Client()
 
 
+def keep_alive_value(cfg: Cfg):
+    ka = str(cfg.keep_alive).strip()
+    return int(ka) if ka.lstrip("-").isdigit() else ka
+
+
 def _resp_get(resp, key):
     try:
         return resp.get(key)
@@ -210,7 +243,7 @@ def llm_chat(cfg: Cfg, messages: list[dict], json_mode: bool = False,
     kwargs = dict(
         model=cfg.llm,
         messages=msgs,
-        keep_alive="30m",
+        keep_alive=keep_alive_value(cfg),
         options={"temperature": temperature, "num_ctx": ctx_for(cfg), "num_predict": num_predict,
                  # Qwen3.5 ships presence_penalty 1.5; on coding videos that punishes repeating the very
                  # terms (function names, libraries) a faithful summary has to repeat.
@@ -282,7 +315,8 @@ def embed_texts(cfg: Cfg, texts: list[str], batch: int = 32) -> list[list[float]
     client = ollama_client(cfg)
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
-        resp = client.embed(model=cfg.embed_model, input=texts[i:i + batch])
+        resp = client.embed(model=cfg.embed_model, input=texts[i:i + batch],
+                           keep_alive=keep_alive_value(cfg))
         out.extend(resp["embeddings"])
     return out
 
@@ -332,12 +366,13 @@ def stage_list(cfg: Cfg, csv_path=None, cookies=None, browser=None, playlist="WL
         # a row with a NULL title is a failed earlier fetch: retry it instead of skipping it forever
         known = {r[0] for r in con.execute("SELECT video_id FROM videos WHERE title IS NOT NULL")}
         print(f"{len(ids)} ids in CSV, {len(known)} with metadata already. Fetching the rest (slow, resumable)...")
-        for pos, vid in enumerate(tqdm(ids)):
-            if vid in known:
-                continue
+        todo = [(pos, vid) for pos, vid in enumerate(ids) if vid not in known]
+        th = Throttle(cfg)
+        for n, (pos, vid) in enumerate(tqdm(todo)):
             m = fetch_meta(vid, cookies, browser)
             upsert_video(con, vid, m["title"], m["channel"], m["duration"], m["upload_date"], pos)
             con.commit()
+            th.wait(last=(n == len(todo) - 1))
         print("done.")
         return
 
@@ -449,7 +484,8 @@ def stage_transcripts(cfg: Cfg, langs: list[str], retry_errors: bool = False) ->
         rows = rows[:cfg.limit]
     print(f"{len(rows)} videos to fetch captions for.")
     blocked = 0
-    for (vid,) in tqdm(rows):
+    th = Throttle(cfg)
+    for i, (vid,) in enumerate(tqdm(rows)):
         try:
             lang, segs, kind = fetch_captions(vid, langs)
             commit_transcript(con, vid, lang, f"captions-{kind}", segs)
@@ -471,26 +507,66 @@ def stage_transcripts(cfg: Cfg, langs: list[str], retry_errors: bool = False) ->
                    ON CONFLICT(video_id) DO UPDATE SET status=excluded.status, error=excluded.error""",
                 (vid, kind, f"{type(e).__name__}: {str(e)[:200]}"))
             con.commit()
-        time.sleep(random.uniform(1.0, 2.5))
+        th.wait(last=(i == len(rows) - 1))
     stage_status(cfg)
 
 
-WHISPER_PROMPT = ("Technical talk about programming and machine learning. Terms: Python, PyTorch, NumPy, "
-                  "pandas, scikit-learn, Docker, Kubernetes, API, GPU, CUDA, LLM, transformer, RAG, "
-                  "embeddings, SQL, TypeScript, React, Git, GitHub.")
+WHISPER_PROMPT = ""  # neutral default: a technical hint can make Whisper hallucinate jargon in other videos
+TECH_WHISPER_PROMPT = ("Technical talk about programming and machine learning. Terms: Python, PyTorch, "
+                       "NumPy, pandas, scikit-learn, Docker, Kubernetes, API, GPU, CUDA, LLM, transformer, "
+                       "RAG, embeddings, SQL, TypeScript, React, Git, GitHub.")
 
 
-def unload_ollama(cfg: Cfg) -> None:
-    """Evict Ollama's models from VRAM so Whisper (or the next model) has the GPU to itself."""
+def _unload_one(client, name: str) -> bool:
+    """Ask Ollama to drop one model from memory now (keep_alive=0). Chat models are unloaded through
+    generate, embedding models through embed. Returns True if either call was accepted."""
+    for call in (lambda: client.generate(model=name, prompt="", keep_alive=0),
+                 lambda: client.embed(model=name, input="", keep_alive=0)):
+        try:
+            call()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def loaded_models(client) -> list[str]:
+    """Names of the models Ollama currently holds in memory (what `ollama ps` shows)."""
+    try:
+        ps = client.ps()
+        models = ps.models if hasattr(ps, "models") else ps["models"]
+        return [(m.model if hasattr(m, "model") else m["model"]) for m in models]
+    except Exception:
+        return []
+
+
+def unload_ollama(cfg: Cfg, everything: bool = False) -> list[str]:
+    """Evict models from VRAM so Whisper (or the next model) has the GPU to itself. By default our two
+    models (LLM + embeddings); everything=True also evicts anything else Ollama has loaded.
+    Returns the names that were unloaded."""
     try:
         client = ollama_client(cfg)
     except Exception:
+        return []
+    names = [cfg.llm, cfg.embed_model]
+    if everything:
+        names += loaded_models(client)
+    return [n for n in dict.fromkeys(names) if _unload_one(client, n)]
+
+
+def stage_unload(cfg: Cfg) -> None:
+    """`unload` command: free the GPU. Everything Ollama has loaded is evicted. Whisper runs inside this
+    script's own process, so it is released when a stage ends; nothing to unload there."""
+    client = ollama_client(cfg)
+    before = loaded_models(client)
+    if not before:
+        print("Ollama has no model loaded; the GPU is already free of it.")
         return
-    for m in {cfg.llm, cfg.embed_model}:
-        try:
-            client.generate(model=m, prompt="", keep_alive=0)
-        except Exception:
-            pass
+    print("Loaded now: " + ", ".join(before))
+    unload_ollama(cfg, everything=True)
+    time.sleep(1.5)  # eviction is asynchronous
+    after = loaded_models(client)
+    print("Still loaded: " + ", ".join(after) if after else "Unloaded. Check with `ollama ps` or `nvidia-smi`.")
 
 
 def stage_whisper(cfg: Cfg, model_name, device, compute_type, max_minutes, cookies, browser,
@@ -523,7 +599,8 @@ def stage_whisper(cfg: Cfg, model_name, device, compute_type, max_minutes, cooki
     print(f"Whisper: {len(rows)} videos. Loading {model_name} on {device} ...")
     unload_ollama(cfg)  # the LLM and Whisper should not share a 12 GB card
     model = WhisperModel(model_name, device=device, compute_type=compute_type)
-    for vid, _ in tqdm(rows):
+    th = Throttle(cfg, batches=False)
+    for i, (vid, _) in enumerate(tqdm(rows)):
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 opts = {"format": "bestaudio/best", "quiet": True, "no_warnings": True,
@@ -546,6 +623,7 @@ def stage_whisper(cfg: Cfg, model_name, device, compute_type, max_minutes, cooki
                        WHERE video_id = ?""",
                     (f"whisper: {type(e).__name__}: {str(e)[:250]}", vid))
                 con.commit()
+        th.wait(last=(i == len(rows) - 1))
     del model
     gc.collect()
 
@@ -564,7 +642,8 @@ PART_SYS = (
 )
 
 
-SUMMARY_TYPES = ("tutorial", "lecture", "talk", "interview", "news", "review", "entertainment", "vlog", "other")
+SUMMARY_TYPES = ("tutorial", "lecture", "talk", "interview", "podcast", "news", "review", "documentary",
+                 "entertainment", "vlog", "other")
 SUMMARY_LEVELS = ("beginner", "intermediate", "advanced", "n/a")
 
 
@@ -621,10 +700,15 @@ def summarize_video(cfg: Cfg, title, channel, duration, text: str) -> dict:
                 f'{label}:\n"""\n{body}\n"""\n\n'
                 "Return JSON with exactly these keys:\n"
                 '- "summary": 3-5 sentences on what the video covers and its main conclusion.\n'
-                '- "key_points": list of 5-8 concrete takeaways (strings).\n'
+                '- "key_points": list of 5-8 concrete takeaways (strings). For technical videos keep the exact '
+                'tool, library, function and command names. For advice, self-improvement, opinion or '
+                'interview videos state each takeaway as a specific claim or action: what to do and why the '
+                'speaker says so, never a vague theme like "the importance of discipline".\n'
                 '- "tags": list of 3-8 lowercase topical tags (1-3 words each).\n'
-                '- "type": one of tutorial, lecture, talk, interview, news, review, entertainment, vlog, other.\n'
-                '- "level": one of beginner, intermediate, advanced, n/a.'
+                '- "type": one of tutorial, lecture, talk, interview, podcast, news, review, documentary, '
+                'entertainment, vlog, other.\n'
+                '- "level": one of beginner, intermediate, advanced, n/a (use n/a unless it teaches a skill '
+                'at a clear level).'
             )
             return llm_json(cfg, SUMMARY_SYS, user, validate=normalize_summary)
         except ContextOverflow as e:  # Ollama says the window was full: retry with smaller parts
@@ -1738,7 +1822,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="context for summarize/categorize/catsummary (capped for short-context models)")
     common.add_argument("--chat-ctx", type=int, default=16384, help="context for the chat command")
     common.add_argument("--presence-penalty", type=float, default=float(os.getenv("WL_PRESENCE", "0.0")),
-                        help="0.0 keeps technical terms repeatable; Qwen3.5's own default is 1.5")
+                        help="0.0 keeps names/terms repeatable; Qwen3.5's own default is 1.5")
+    common.add_argument("--delay-min", type=float, default=float(os.getenv("WL_DELAY_MIN", "5")),
+                        help="min seconds between requests to YouTube (default 5)")
+    common.add_argument("--delay-max", type=float, default=float(os.getenv("WL_DELAY_MAX", "10")),
+                        help="max seconds between requests to YouTube (default 10)")
+    common.add_argument("--batch-size", type=int, default=int(os.getenv("WL_BATCH_SIZE", "50")),
+                        help="videos per batch before a longer pause; 0 = no batch pauses (default 50)")
+    common.add_argument("--batch-pause", type=float, default=float(os.getenv("WL_BATCH_PAUSE", "600")),
+                        help="seconds to pause between batches (default 600)")
+    common.add_argument("--keep-alive", default=os.getenv("WL_KEEP_ALIVE", "30m"),
+                        help="how long Ollama keeps a model in VRAM after its last request: '5m', '0' = "
+                             "unload right after every request (default 30m)")
     common.add_argument("--limit", type=int, default=None, help="process at most N pending items (test with 5)")
 
     src = argparse.ArgumentParser(add_help=False)
@@ -1761,7 +1856,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also re-transcribe videos whose captions are YouTube auto-captions")
     p.add_argument("--category", type=int, help="only videos in this category id (after categorize)")
     p.add_argument("--whisper-prompt", default=WHISPER_PROMPT,
-                   help="vocabulary hint; use '' to disable (e.g. for non-technical or non-English videos)")
+                   help="custom vocabulary hint (default: none)")
+    p.add_argument("--whisper-tech", action="store_true",
+                   help="use the programming/ML vocabulary hint; only for technical videos "
+                        "(e.g. with --category N)")
     p.add_argument("--device", default="cuda")
     p.add_argument("--compute-type", default="float16")
     p.add_argument("--max-minutes", type=int, default=150)
@@ -1798,6 +1896,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rerank", action="store_true")
     p.add_argument("--top", type=int, default=8)
     sub.add_parser("status", parents=[common])
+    sub.add_parser("unload", parents=[common])
     p = sub.add_parser("run", parents=[common, src])
     p.add_argument("--langs", default="en,en-US,en-GB,en-IN,hi")
     p.add_argument("--no-whisper", action="store_true", help="skip the Whisper stage")
@@ -1805,6 +1904,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also redo auto-captions with Whisper (slow: only worth it for technical videos)")
     p.add_argument("--whisper-model", default="large-v3-turbo")
     p.add_argument("--whisper-prompt", default=WHISPER_PROMPT)
+    p.add_argument("--whisper-tech", action="store_true",
+                   help="use the programming/ML vocabulary hint (only if the whole list is technical)")
     p.add_argument("--device", default="cuda")
     p.add_argument("--compute-type", default="float16")
     p.add_argument("--max-minutes", type=int, default=150)
@@ -1816,7 +1917,9 @@ def main() -> None:
     args = build_parser().parse_args()
     cfg = Cfg(db=args.db, chroma=args.chroma, out=args.out, llm=args.llm, embed_model=args.embed_model,
               host=args.host, num_ctx=args.num_ctx, chat_ctx=args.chat_ctx,
-              presence_penalty=args.presence_penalty, limit=args.limit)
+              presence_penalty=args.presence_penalty, limit=args.limit, keep_alive=args.keep_alive,
+              delay_min=args.delay_min, delay_max=args.delay_max, batch_size=args.batch_size,
+              batch_pause=args.batch_pause)
     if ctx_for(cfg) != cfg.num_ctx:
         print(f"note: {cfg.llm} is capped at {ctx_for(cfg)} tokens of context (requested {cfg.num_ctx}).")
     c = args.cmd
@@ -1826,7 +1929,8 @@ def main() -> None:
         stage_transcripts(cfg, args.langs.split(","), args.retry_errors)
     elif c == "whisper":
         stage_whisper(cfg, args.whisper_model, args.device, args.compute_type, args.max_minutes,
-                      args.cookies, args.cookies_from_browser, args.whisper_prompt,
+                      args.cookies, args.cookies_from_browser,
+                      args.whisper_prompt or (TECH_WHISPER_PROMPT if args.whisper_tech else ""),
                       args.include_generated, args.category, args.max_attempts)
     elif c == "summarize":
         stage_summarize(cfg, args.refresh_stale)
@@ -1847,15 +1951,21 @@ def main() -> None:
         if stage_export_obsidian(cfg, args.vault, args.evidence):
             sys.exit(3)  # some notes were skipped to protect your content; see the list above
     elif c == "chat":
-        cmd_chat(cfg, args.rerank, args.top)
+        try:
+            cmd_chat(cfg, args.rerank, args.top)
+        finally:
+            unload_ollama(cfg)  # free the GPU when you quit chat (it reloads in seconds next time)
     elif c == "status":
         stage_status(cfg)
+    elif c == "unload":
+        stage_unload(cfg)
     elif c == "run":
         stage_list(cfg, args.csv, args.cookies, args.cookies_from_browser, args.playlist)
         stage_transcripts(cfg, args.langs.split(","))
         if not args.no_whisper:  # before summarize, so Whisper has the GPU to itself
             stage_whisper(cfg, args.whisper_model, args.device, args.compute_type, args.max_minutes,
-                          args.cookies, args.cookies_from_browser, args.whisper_prompt,
+                          args.cookies, args.cookies_from_browser,
+                          args.whisper_prompt or (TECH_WHISPER_PROMPT if args.whisper_tech else ""),
                           args.whisper_include_generated)
         stage_summarize(cfg)
         stage_embed(cfg)
@@ -1863,6 +1973,7 @@ def main() -> None:
         stage_categorize(cfg, args.k)
         stage_catsummary(cfg)
         stage_export(cfg)
+        unload_ollama(cfg, everything=True)  # an overnight run should not leave models sitting in VRAM
         pending = {k: v for k, v in pipeline_pending(connect(cfg), cfg).items() if v}
         if pending:  # an interrupted or blocked run must not look like a finished one
             print("\nINCOMPLETE: " + "; ".join(f"{v} {k}" for k, v in pending.items())
