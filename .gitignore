@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Files to ignore
+chroma_db/
+cookies.txt
+wl.sqlite
