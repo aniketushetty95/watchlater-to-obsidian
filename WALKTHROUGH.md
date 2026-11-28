@@ -112,7 +112,8 @@ The dashboard note uses the Dataview community plugin.
 When the smoke test looks right:
 
 ```bash
-# overnight; Whisper runs by default, before summarize. Add --no-whisper to skip it.
+# overnight (~4-5 h of paced caption fetching, then Whisper/summaries). Whisper runs by default,
+# before summarize; add --no-whisper to skip it. Pacing defaults are conservative (see README: Pacing).
 python watchlater_rag.py run --cookies cookies.txt
 ```
 
@@ -132,8 +133,8 @@ YouTube auto-captions mangle technical terms. After categorizing, list the categ
 
 ```bash
 python watchlater_rag.py chat        # type /cats to see ids, then /quit
-python watchlater_rag.py whisper --include-generated --category 7 --limit 3   # time 3 videos first
-python watchlater_rag.py whisper --include-generated --category 7             # then the whole category
+python watchlater_rag.py whisper --include-generated --category 7 --whisper-tech --limit 3   # time 3 videos first
+python watchlater_rag.py whisper --include-generated --category 7 --whisper-tech             # then the whole category
 python watchlater_rag.py summarize
 python watchlater_rag.py embed
 python watchlater_rag.py catsummary --redo
@@ -149,6 +150,7 @@ Replacing a transcript deletes its old summary and chunks automatically, so `sum
 | Add newly saved videos | `list --cookies cookies.txt`, then `run --cookies cookies.txt`, then `export-obsidian` |
 | Ask questions across everything | `python watchlater_rag.py chat` (`/cat 3` to scope to a category, `/summary 3` for the guide) |
 | Re-cluster with different granularity | `categorize --k 25`, `catsummary --redo`, `export-obsidian` |
+| Free the GPU right now | `python watchlater_rag.py unload` (then `ollama ps` should be empty) |
 | See what's left (and stale summaries) | `python watchlater_rag.py status` |
 | Redo summaries after changing model/prompt | `summarize --refresh-stale`, then `embed`, `anchor`, `export-obsidian` |
 | Try another model | `compare --models qwen3.5:9b,gemma2:9b --n 8`, read `out/compare_models.md` |

@@ -25,6 +25,7 @@ list ─► transcripts ─► whisper ─► summarize ─► embed ─► cate
 | `export` | Markdown per category, `all_videos.csv`, optional NotebookLM bundles | `out/` |
 | `export-obsidian` | One note per video + category hubs in an Obsidian vault | your vault |
 | `compare` | Same random videos through several models, side by side | `out/compare_models.md` |
+| `unload` | Evicts all Ollama models from VRAM and verifies | GPU memory freed |
 | `chat` | RAG chat, optionally scoped to a category, timestamped links | terminal |
 
 Every stage is resumable: re-running only touches pending items. Ctrl+C is safe.
@@ -81,17 +82,59 @@ Three ways to use it, cheapest first:
 | Command | Transcribes | Use when |
 |---|---|---|
 | `whisper` (also part of `run`) | only videos with **no captions** | always; these would otherwise be unusable |
-| `whisper --include-generated --category 7` | auto-captioned videos in **one category** | coding/technical categories, where auto-captions turn "PyTorch" into "pie torch" and "NumPy" into "num pie" |
+| `whisper --include-generated --category 7 --whisper-tech` | auto-captioned videos in **one category** | coding/technical categories, where auto-captions turn "PyTorch" into "pie torch" and "NumPy" into "num pie" |
 | `whisper --include-generated` | **every** auto-captioned video | only if you can afford it: roughly 400 hours of audio for 800 half-hour videos |
 
 Suggested workflow for a coding-heavy list: run everything once on captions, look at `/cats`, then re-transcribe just the technical categories with `--include-generated --category N`, then re-run `summarize` and `embed`. (Replacing a transcript automatically deletes its old summary and chunks so they are rebuilt; category assignment stays until you re-run `categorize`.)
 
 Details:
 - **Default model `large-v3-turbo`**: much faster than `large-v3`, multilingual, slightly less accurate. Use `--whisper-model large-v3` if accuracy matters more than hours. I have not measured speed on a 3060: run `whisper --limit 3` and extrapolate before committing to a category.
-- **`--whisper-prompt`**: a vocabulary hint (Python, PyTorch, CUDA, ...) that helps with technical spelling. The default is programming/ML flavoured; pass `''` for non-technical or non-English videos, where it can bias the output.
+- **Vocabulary hint:** off by default, because a programming hint can make Whisper hallucinate jargon in self-improvement, interview or non-English audio. Add `--whisper-tech` (the Python/PyTorch/CUDA/... list) only when transcribing technical videos, e.g. `whisper --include-generated --category 7 --whisper-tech`. `--whisper-prompt "..."` sets your own.
 - **VRAM:** the script unloads Ollama's models before loading Whisper and frees Whisper afterwards, so the two never share the card. Don't run `chat` at the same time.
 - `--max-minutes 150` skips very long videos (they are slow and rarely worth it); `--limit N` caps the batch.
 - `condition_on_previous_text=False` and VAD filtering are on to avoid the hallucination loops Whisper can fall into on long audio.
+
+## Mixed content: technical and everything else
+
+Nothing in the pipeline assumes technical videos. Categories come from clustering, so self-improvement, interviews and documentaries form their own groups. What is adapted:
+- **Summaries:** the prompt tells the model to keep exact tool/function names for technical videos and to write advice/self-improvement/opinion videos as specific claims or actions ("what to do and why the speaker says so") rather than vague themes. Types now include `podcast` and `documentary`; `level` is `n/a` unless a video teaches a skill at a clear level.
+- **Whisper:** the vocabulary hint is opt-in (`--whisper-tech`), and re-transcribing auto-captions (`--include-generated`) is only worth it per technical category. Self-improvement videos are mostly clear speech, where YouTube's auto-captions are usually fine.
+- **Presence penalty:** 0.0 suits both kinds. Raise it only if you see repeated sentences.
+
+## Pacing, batches and rate limits
+
+There is no need to split the playlist: every stage is resumable, so the script does the batching.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `--delay-min` / `--delay-max` | 5 / 10 s | random wait after each request to YouTube |
+| `--batch-size` | 50 | videos per batch |
+| `--batch-pause` | 600 s | pause between batches |
+
+This works out to about 180 videos per hour, so 800 videos take roughly 4 to 5 hours of caption fetching (overnight is fine).
+
+Where the numbers come from: the yt-dlp project documents that guest sessions hit rate limits at about 300 videos/hour (~1000 page/player requests), accounts at about 2000 videos/hour, and recommends a 5-10 second delay between downloads. The caption library's own limit is **not documented**, so I applied the same budget with a safety margin. These are conservative defaults, not measured thresholds.
+
+- **No blocks at all?** Speed up: `--delay-min 3 --delay-max 6 --batch-pause 180`.
+- **Seeing `blocked`?** The run backs off, stops after repeated blocks and resumes next time. Wait an hour, switch network, and slow down: `--delay-min 8 --delay-max 15 --batch-size 30 --batch-pause 900`.
+- **Prefer to work in sessions instead?** `transcripts --limit 200` per session; it continues where it left off.
+- **Takeout CSV import** makes one full YouTube page request per video, so it is paced the same way (800 videos is hours). `list --cookies cookies.txt` returns title, channel and duration for the whole playlist in one request: prefer it.
+- **Whisper** downloads get only the per-item delay (no batch pause): transcription already spaces them out.
+- **Local requests need no waiting.** Ollama and Chroma run on your machine; only YouTube is rate limited.
+- Using cookies raises YouTube's limit but puts that account at risk of a temporary or permanent ban (the yt-dlp docs warn about this). Use a throwaway account if you can.
+
+## GPU memory: loading and unloading
+
+```bash
+python watchlater_rag.py unload      # evict every model Ollama has loaded, then verify
+ollama ps                            # should list nothing afterwards
+nvidia-smi                           # GPU memory view (works inside WSL)
+```
+
+- `unload` evicts the chat model, the embedding model and anything else Ollama holds. Whisper runs inside this script's own process, so it is released when a command ends.
+- **Automatic:** `run` unloads everything when it finishes; `chat` unloads when you quit; `whisper` and `compare` free the GPU before loading their model.
+- **`--keep-alive`** (env `WL_KEEP_ALIVE`, default `30m`) controls how long Ollama keeps a model after its last request. `--keep-alive 0` unloads after every request (frees VRAM immediately, but reloads the model each time, which is slow for batch work); `5m` is a good middle for interactive use.
+- A model running for another app, a browser or a game on the same 12 GB card is the usual reason a stage becomes slow: check `nvidia-smi`.
 
 ## Context length: what to use
 
@@ -118,7 +161,7 @@ The script's single-pass limit is `(context − 2500) × 3` characters: about 17
 
 Switching context sizes between runs makes Ollama reload the model (a few seconds). That is why stages share one value and chat is a separate process.
 
-## Presence penalty (coding videos)
+## Presence penalty
 
 `--presence-penalty` (env `WL_PRESENCE`), default **0.0**, passed to Ollama on every call.
 
@@ -160,7 +203,7 @@ Read the report for: failures (invalid JSON), whether key points name the real t
 
 | Stage | ~800 videos |
 |---|---|
-| captions | 30-45 min (throttled on purpose) |
+| captions | ~4-5 h with the default pacing (about 180 videos/hour; see Pacing) |
 | whisper | unmeasured: run `whisper --limit 3` and extrapolate |
 | summarize | several hours; measure with `--limit 5` and multiply (long videos take the map-reduce path at 32k only beyond ~100 min) |
 | embed | ~10-20 min |
